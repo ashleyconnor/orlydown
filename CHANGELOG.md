@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--refresh-token` (or `$JWT_RT`) takes the `orm-rt` cookie. When the JWT
+  expires mid-download, it is exchanged for a new one. `--jwt` also falls back
+  to `$JWT`.
+
 ## [0.2.0] - 2026-10-16
 
 ### Added

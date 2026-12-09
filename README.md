@@ -107,6 +107,7 @@ $ echo $?
 | Option           | Description                                                                   |
 | ---------------- | ----------------------------------------------------------------------------- |
 | `--jwt TOKEN`    | Your `orm-jwt` cookie. Without it, chapters are cut short.                    |
+| `--refresh-token TOKEN` | Your `orm-rt` cookie (or `$JWT_RT`). Renews an expired JWT mid-download. |
 | `--require-auth` | Exit with an error if no JWT is given or it isn't accepted.                   |
 | `--title`        | Name the epub after the book title instead of its ID.                         |
 | `--delay N`      | Wait `N` seconds between pages of the file list. Try `5` if you get 403 errors. |

@@ -1,14 +1,17 @@
 import argparse
+import base64
 import json
 import os
 import posixpath
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from http.cookies import SimpleCookie
 from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 
@@ -108,15 +111,65 @@ def to_xhtml(s, root_path, path, stylesheets):
     ).encode('utf-8')
 
 
-def make_getter(jwt):
+def jwt_expiry(jwt):
+    """Return the exp claim of a JWT as a Unix timestamp, or None if unreadable."""
+    try:
+        payload = jwt.split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload))['exp'])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # keep the Set-Cookie of a redirect response readable
+
+
+def renew_jwt(jwt, refresh_token):
+    """Trade an expired orm-jwt plus orm-rt for a fresh orm-jwt.
+
+    This is the request a browser makes on a page load. O'Reilly will not renew
+    a token that is still live, and orm-rt alone is not enough.
+    """
+    request = urllib.request.Request(BASE_URL + '/profile/', headers={
+        'User-Agent': 'orlydown',
+        'Cookie': f'orm-rt={refresh_token}; orm-jwt={jwt}',
+    })
+    try:
+        response = urllib.request.build_opener(_NoRedirect).open(request)
+    except urllib.error.HTTPError as e:
+        response = e  # a redirect or error response can still carry the cookie
+    with response:
+        cookies = SimpleCookie()
+        for header in response.headers.get_all('Set-Cookie') or []:
+            cookies.load(header)
+    if 'orm-jwt' not in cookies:
+        raise RuntimeError('Could not renew the JWT; the refresh token may have been revoked.')
+    return cookies['orm-jwt'].value
+
+
+def make_getter(jwt, refresh_token=None):
     headers = {'User-Agent': 'orlydown'}
-    if jwt:
-        headers['Cookie'] = f'orm-jwt={jwt}'
+    lock = threading.Lock()
+    state = {'jwt': jwt}
+
+    def current_jwt():
+        """The JWT to send, renewed first if it has expired and we can renew it."""
+        with lock:
+            expiry = jwt_expiry(state['jwt']) if state['jwt'] else None
+            if refresh_token and expiry is not None and time.time() >= expiry:
+                print('JWT expired, renewing…')
+                state['jwt'] = renew_jwt(state['jwt'], refresh_token)
+            return state['jwt']
 
     def get(url, retries=MAX_RETRIES):
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as r:
+                request_headers = dict(headers)
+                if token := current_jwt():
+                    request_headers['Cookie'] = f'orm-jwt={token}'
+                with urllib.request.urlopen(urllib.request.Request(url, headers=request_headers)) as r:
                     return r.read()
             except urllib.error.HTTPError as e:
                 if attempt == retries or e.code not in RETRY_STATUSES:
@@ -216,9 +269,14 @@ def main():
         'ID of the book, as found in its URL, '
         'e.g. 9781491958698 in https://learning.oreilly.com/library/view/…/9781491958698/'
     ))
-    parser.add_argument('--jwt', metavar='TOKEN', help=(
+    parser.add_argument('--jwt', metavar='TOKEN', default=os.environ.get('JWT'), help=(
         'Value of the orm-jwt cookie from a logged-in browser session. '
-        'Without it, chapters are cut short.'
+        'Without it, chapters are cut short. Defaults to $JWT.'
+    ))
+    parser.add_argument('--refresh-token', metavar='TOKEN', help=(
+        'Value of the orm-rt cookie. When the JWT expires during a download, '
+        'it is used, together with the expired JWT, to get a new one. '
+        'Defaults to $JWT_RT.'
     ))
     parser.add_argument('--require-auth', action='store_true', help=(
         'Exit with an error instead of downloading truncated chapters '
@@ -233,9 +291,10 @@ def main():
         'Name the file after the book title instead of its ID.'
     ))
     args = parser.parse_args()
+    args.refresh_token = args.refresh_token or os.environ.get('JWT_RT')
 
     filename = f'{args.book_id}.epub'
-    get = make_getter(args.jwt)
+    get = make_getter(args.jwt, args.refresh_token)
 
     if args.jwt and check_auth(get):
         print('Authentication successful.')
