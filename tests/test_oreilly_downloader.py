@@ -103,6 +103,33 @@ class RetryTests(unittest.TestCase):
             self.assertFalse(od.check_auth(od.make_getter('jwt')))
         self.assertEqual(urlopen.call_count, 1)
 
+    def test_expired_jwt_is_renewed_with_refresh_token(self):
+        import base64, json, time
+        def make(exp):
+            body = base64.urlsafe_b64encode(json.dumps({'exp': exp}).encode()).decode().rstrip('=')
+            return f'h.{body}.s'
+        old, fresh = make(time.time() - 10), make(time.time() + 600)
+        sent = []
+        def fake_urlopen(request):
+            sent.append(request.get_header('Cookie'))
+            return mock.MagicMock(**{'__enter__.return_value.read.return_value': b'ok'})
+        with mock.patch.object(od, 'renew_jwt', return_value=fresh) as renew, \
+                mock.patch.object(od.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            get = od.make_getter(old, 'rt')
+            get('https://example.com')
+            get('https://example.com')
+        renew.assert_called_once_with(old, 'rt')
+        self.assertEqual(sent, [f'orm-jwt={fresh}'] * 2)
+
+    def test_live_jwt_is_not_renewed(self):
+        import base64, json, time
+        body = base64.urlsafe_b64encode(json.dumps({'exp': time.time() + 600}).encode()).decode()
+        with mock.patch.object(od, 'renew_jwt') as renew, \
+                mock.patch.object(od.urllib.request, 'urlopen',
+                                  return_value=mock.MagicMock(**{'__enter__.return_value.read.return_value': b'ok'})):
+            od.make_getter(f'h.{body}.s', 'rt')('https://example.com')
+        renew.assert_not_called()
+
     def test_pool_size_is_bounded(self):
         with mock.patch.object(od, 'ThreadPoolExecutor', wraps=od.ThreadPoolExecutor) as pool:
             with zipfile.ZipFile(io.BytesIO(), 'w') as zfh:
